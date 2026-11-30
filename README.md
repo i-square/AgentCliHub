@@ -71,6 +71,18 @@ PM2 与文档中的 systemd 示例均监听 `0.0.0.0:8123`，仅在受信内网�
 
 macOS 支持检查、探测、npm 更新、配置写入、重启和 PATH 修复；当前独立安装与清理依赖 GNU/Linux 工具，能力入口会拒绝这两项操作。技术支持范围不改变 `enabled`、`blocked` 或 `duplicateOfLocal`。
 
+### 输出编码
+
+下发脚本的编码与目标机输出的编码是两条独立链路，后者按环境分别处理：
+
+| 环境 | 输出编码来源 | 处理 |
+| --- | --- | --- |
+| Windows PowerShell（本机 / SSH） | 控制台代码页，中文系统为 CP936 | 脚本开头强制 `[Console]::OutputEncoding = UTF-8`；探测时缓存代码页作为兜底 |
+| Windows cmd 子进程 | 继承父进程代码页 | 同上，子进程绕过时由兜底解码覆盖 |
+| Linux / macOS Bash | locale，通常为 UTF-8 | 约定 UTF-8 |
+
+接收端按「严格 UTF-8 → 目标机传统编码（GBK/Big5/Shift_JIS/EUC-KR 等）→ latin1 逐字节保留」解码。`stdout` / `stderr` 始终由原始字节重新解码，实时日志只是流式视图，因此即便日志中途出现编码切换，解析结果仍然准确。
+
 ### 非标准环境与代理
 
 若某主机 NVM 不在默认 HOME，或 npm 需要代理，可在页面“编辑”中配置 Shell prelude，例如：

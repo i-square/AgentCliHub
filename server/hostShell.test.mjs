@@ -112,7 +112,27 @@ test("平台探测拒绝 stderr 伪标记，失败不缓存；shell 覆盖变更
   await shell.resolveRuntime(host);
   assert.equal(calls, 2);
   assert.equal((await shell.resolveRuntime({ ...host, shell: "pwsh" })).platform.sysname, "windows");
-  assert.equal(calls, 3);
+  // 显式覆盖无法从 shell 探测里拿到输出编码，故额外一次探测（结果按 host 缓存，不随调用增长）
+  assert.equal(calls, 4);
+  await shell.resolveRuntime({ ...host, shell: "pwsh" });
+  assert.equal(calls, 4, "编码探测按 host 缓存");
+});
+
+test("显式覆盖的 Windows 主机仍能取回输出编码，探测失败不阻塞执行", async () => {
+  const commands = [];
+  const shell = createHostShell({ ssh: async (_id, command) => {
+    commands.push(command);
+    // 编码标记位于 -EncodedCommand 的 base64 载荷内，这里模拟 PowerShell 实际输出
+    return result("__ACH_WINDOWS_OUTPUT_ENCODING__=936|zh-CN\n__ACH_PLATFORM__=windows|AMD64|\n");
+  } });
+  const runtime = await shell.resolveRuntime({ id: "win", kind: "ssh", shell: "pwsh" });
+  assert.equal(runtime.outputEncoding, "gbk");
+  assert.ok(commands.some((command) => command.includes("-EncodedCommand")), "探测使用 -EncodedCommand 下发，不发送业务脚本");
+
+  const broken = createHostShell({ ssh: async () => ({ code: 1, stdout: "", stderr: "", output: "" }) });
+  const fallback = await broken.detectHostShell({ id: "win2", kind: "ssh", shell: "pwsh" });
+  assert.equal(fallback.family, "windows", "覆盖值仍然生效");
+  assert.equal(fallback.outputEncoding, undefined, "探测失败时按严格 UTF-8 解码");
 });
 
 test("macOS 的 Bash 不等于支持 GNU 安装/清理，npm 仍受支持", () => {

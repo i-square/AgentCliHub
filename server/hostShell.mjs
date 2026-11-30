@@ -2,8 +2,10 @@
 // SSH 默认 shell 与最终命令环境必须一致，禁止在 Windows OpenSSH 中无条件进入 WSL bash。
 import { runProcess, runSsh } from "./exec.mjs";
 import { detectLocalPlatform } from "./platform.mjs";
+import { encodingFromWindowsProbe } from "./outputEncoding.mjs";
 
 const WINDOWS_MARKER = "__ACH_WINDOWS_POWERSHELL__";
+const WINDOWS_ENCODING_MARKER = "__ACH_WINDOWS_OUTPUT_ENCODING__";
 const BASH_MARKER = "__ACH_BASH_SHELL__";
 
 export function normalizeShellOverride(value) {
@@ -14,17 +16,31 @@ export function normalizeShellOverride(value) {
   throw new Error(`非法的 shell 覆盖: ${value}；仅支持 pwsh、powershell、bash`);
 }
 
+/** 从探测输出中取出“代码页|区域”片段；未探测到时返回 null。 */
+function parseEncodingProbe(output) {
+  const line = String(output ?? "")
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .find((item) => item.startsWith(`${WINDOWS_ENCODING_MARKER}=`));
+  return line ? line.slice(WINDOWS_ENCODING_MARKER.length + 1).split("|") : null;
+}
+
 export function parseWindowsShellProbe(output) {
   const lines = String(output ?? "").split(/\r?\n/).map((line) => line.trim());
   const index = lines.indexOf(WINDOWS_MARKER);
   if (index < 0) return null;
   const edition = lines.slice(index + 1).find((line) => /^(Core|Desktop)$/i.test(line));
   if (!edition) return null;
-  return {
+  const shell = {
     family: "windows",
     executable: edition?.toLowerCase() === "desktop" ? "powershell" : "pwsh",
     source: "detected"
   };
+  // 输出编码只在探测到代码页/区域时附带，取值见 outputEncoding.mjs；缺失时按严格 UTF-8 解码。
+  const [codePage, culture] = parseEncodingProbe(output) ?? [];
+  const encoding = encodingFromWindowsProbe(codePage, culture);
+  if (encoding) shell.outputEncoding = encoding;
+  return shell;
 }
 
 /** 简单依赖参数用于四种环境的契约测试；生产使用文件末尾的默认实例。 */
@@ -42,19 +58,26 @@ export function createHostShell({ run = runProcess, ssh = runSsh, localPlatform 
   }
 
   function executePwsh(host, shell, script, opts = {}) {
-    const source = host.kind === "local" ? script : `${WINDOWS_SSH_PATH_PRELUDE}\n${script}`;
+    // 脚本经 -EncodedCommand（UTF-16LE）传入，中文本身无损；但 PowerShell 写 stdout 用的是
+    // 控制台输出编码，中文 Windows 默认为 CP936，而 Node 端按 UTF-8 解码，会得到乱码。
+    // 因此在每个脚本开头显式把输出编码切到 UTF-8；SSH 场景再追加 PATH 合并前导。
+    // 目标机传统编码（shell.outputEncoding）作为兜底，处理切换失效或子进程绕过的情况。
+    const pathPrelude = host.kind === "local" ? "" : WINDOWS_SSH_PATH_PRELUDE;
+    const source = `${WINDOWS_OUTPUT_ENCODING_PRELUDE}\n${pathPrelude}\n${script}`;
     const encoded = Buffer.from(source, "utf16le").toString("base64");
     const args = ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded];
+    const runOpts = { encoding: shell.outputEncoding ?? null, ...opts };
     return host.kind === "local"
-      ? run(shell.executable, args, opts)
-      : ssh(host.id, `${shell.executable} ${args.join(" ")}`, opts);
+      ? run(shell.executable, args, runOpts)
+      : ssh(host.id, `${shell.executable} ${args.join(" ")}`, runOpts);
   }
 
   async function detectRemoteShell(host) {
     // 该标记命令在 PowerShell 中成功，在 bash 中只是不存在的命令；不会修改目标环境。
+    // 同一次探测顺带取回控制台代码页与区域，用于输出编码兜底，省一次往返。
     const windows = await ssh(
       host.id,
-      `Write-Output '${WINDOWS_MARKER}'; Write-Output $PSVersionTable.PSEdition`,
+      `Write-Output '${WINDOWS_MARKER}'; Write-Output $PSVersionTable.PSEdition; Write-Output ('${WINDOWS_ENCODING_MARKER}=' + [int][Console]::OutputEncoding.CodePage + '|' + [System.Globalization.CultureInfo]::CurrentCulture.Name)`,
       { timeoutMs: 20_000 }
     );
     const parsed = parseWindowsShellProbe(windows.stdout);
@@ -80,7 +103,7 @@ export function createHostShell({ run = runProcess, ssh = runSsh, localPlatform 
     }
     if (host.kind !== "ssh") throw new Error(`未知连接方式: ${host.kind}`);
     const override = normalizeShellOverride(host.shell);
-    if (override) return override;
+    if (override) return withOverrideEncoding(host, override);
     const key = cacheKey(host);
     if (!shellCache.has(key)) {
       const pending = detectRemoteShell(host);
@@ -91,6 +114,27 @@ export function createHostShell({ run = runProcess, ssh = runSsh, localPlatform 
         shellCache.delete(key);
         throw error;
       }
+    }
+    return shellCache.get(key);
+  }
+
+  /** 显式 shell 覆盖时跳过 shell 探测，但输出编码仍单独取回；探测失败不阻塞执行。 */
+  async function withOverrideEncoding(host, override) {
+    if (override.family !== "windows") return override;
+    const key = cacheKey(host);
+    if (!shellCache.has(key)) {
+      shellCache.set(key, (async () => {
+        try {
+          const source = `Write-Output ('${WINDOWS_ENCODING_MARKER}=' + [int][Console]::OutputEncoding.CodePage + '|' + [System.Globalization.CultureInfo]::CurrentCulture.Name)`;
+          const encoded = Buffer.from(source, "utf16le").toString("base64");
+          const result = await ssh(host.id, `${override.executable} -NoProfile -NonInteractive -EncodedCommand ${encoded}`, { timeoutMs: 20_000 });
+          const [codePage, culture] = parseEncodingProbe(result.stdout) ?? [];
+          const encoding = encodingFromWindowsProbe(codePage, culture);
+          return encoding ? { ...override, outputEncoding: encoding } : override;
+        } catch {
+          return override;
+        }
+      })());
     }
     return shellCache.get(key);
   }
@@ -144,6 +188,15 @@ export function createHostShell({ run = runProcess, ssh = runSsh, localPlatform 
 
   return { detectHostShell, resolveRuntime, getKnownRuntime, runHostPwsh, runHostBash };
 }
+
+// Windows 控制台默认按系统代码页（中文为 CP936）编码 stdout，与 Node 侧的 UTF-8 解码不一致。
+// 统一在脚本开头切换到 UTF-8；设置失败不影响脚本本身，故用 try/catch 兜底。
+const WINDOWS_OUTPUT_ENCODING_PRELUDE = String.raw`
+try {
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+  $OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
+`.trim();
 
 // Windows OpenSSH 不一定继承桌面终端的用户 PATH。只修改本次子进程环境，不写注册表。
 const WINDOWS_SSH_PATH_PRELUDE = String.raw`
