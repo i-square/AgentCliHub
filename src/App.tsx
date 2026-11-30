@@ -311,8 +311,9 @@ export default function App() {
           <button
             className="ghost"
             disabled={restartRunning || batchBusy || selectedEnabled.length === 0}
+            title="结束后端 codex app-server 进程，客户端下次连接时自动拉起并加载新配置"
             onClick={() => batchRestart(selectedEnabled)}
-          >重启 app-server</button>
+          >停止 app-server</button>
           <button
             className="ghost"
             disabled={batchBusy || (selectedEnabled.length === 0 && enabledHosts.length === 0)}
@@ -336,8 +337,9 @@ export default function App() {
           <button
             className="ghost"
             disabled={restartRunning || batchBusy || enabledHosts.length === 0}
+            title="结束后端 codex app-server 进程，客户端下次连接时自动拉起并加载新配置"
             onClick={() => batchRestart(enabledHosts)}
-          >重启 app-server</button>
+          >停止 app-server</button>
         </div>
       </div>
 
@@ -519,8 +521,8 @@ function HostRow(props: {
               className="restart-btn"
             disabled={!host.enabled || busy}
             onClick={props.onRestart}
-            title="结束后端 codex app-server 进程，Codex desktop 重连后自动拉起新版本"
-          >重启 app-server</button>
+            title="结束后端 codex app-server 进程；客户端下次连接时自动拉起并加载新配置"
+          >停止 app-server</button>
           </>
         }
       />

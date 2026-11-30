@@ -9,7 +9,7 @@ const operations = {
   autoUpdate: { label: "自动更新配置" },
   catalogPush: { label: "catalog 推送" },
   claudeSettings: { label: "Claude 设置写入" },
-  restart: { label: "app-server 重启" },
+  restart: { label: "app-server 停止" },
   cleanup: { label: "旧版本清理", platforms: ["windows", "linux"] },
   pathRepair: { label: "PATH 修复" }
 };

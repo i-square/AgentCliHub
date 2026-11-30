@@ -1,4 +1,4 @@
-// 领域逻辑：Codex CLI / Claude Code 的状态检查、npm 更新（含 rename 失败清理重试）、app-server 重启、模型目录推送
+// 领域逻辑：Codex CLI / Claude Code 的状态检查、npm 更新（含 rename 失败清理重试）、app-server 停止、模型目录推送
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -301,7 +301,7 @@ export async function updateTool(host, toolId, onData) {
   const candidates = pathsUnderNpmRoot(attempt.npmRoot, parseRenamePaths(attempt.output));
   if (candidates.length === 0) {
     throw new Error(
-      "npm 更新失败且未匹配到可自动清理的 rename 目录；若是文件占用（如 app-server 正在运行），请先重启 app-server 再更新。详见日志。"
+      "npm 更新失败且未匹配到可自动清理的 rename 目录；若是文件占用（如 app-server 正在运行），请先停止 app-server 再更新。详见日志。"
     );
   }
 
@@ -353,6 +353,6 @@ export async function restartAppServer(host, onData) {
   const result = shell.family === "windows"
     ? await runHostPwsh(host, WINDOWS_RESTART_SCRIPT, { onData, timeoutMs: 60_000 })
     : await runHostBash(host, bashRestartScript(host), { onData, timeoutMs: 60_000 });
-  if (result.code !== 0) throw new Error("app-server 重启失败，详见日志");
+  if (result.code !== 0) throw new Error("app-server 停止失败，详见日志");
   return { ok: true };
 }

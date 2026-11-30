@@ -19,7 +19,7 @@
 - **下载与中转**：目标机可直连时直接下载，否则由 hub 下载校验后经 SSH 流式中转。
 - **渠道与版本**：支持 stable/latest/预发布或固定版本；版本缓存默认每 6 小时检查，可配置代理、镜像与 GitHub Token。
 - **npm 兜底**：按主机或工具切换为 npm 安装与更新，支持 npm rename 失败后的受限清理重试。
-- **维护操作**：PATH 预检与显式修复、旧版本清理、官方自动更新接管、Codex app-server 重启。
+- **维护操作**：PATH 预检与显式修复、旧版本清理、官方自动更新接管、Codex app-server 停止（客户端重连后自动拉起）。
 - **批量任务**：批量检查、探测、安装与更新；同主机写操作串行，任务日志通过 SSE 实时显示。
 
 ### 模型目录
@@ -69,7 +69,7 @@ PM2 与文档中的 systemd 示例均监听 `0.0.0.0:8123`，仅在受信内网�
 | 文件传输 | 本机文件流；SSH PowerShell 原始 stdin 流 | 本机文件流；SSH Bash 原始 stdin 流 |
 | 独立安装 / 清理 | Windows 实现 | Linux 实现 |
 
-macOS 支持检查、探测、npm 更新、配置写入、重启和 PATH 修复；当前独立安装与清理依赖 GNU/Linux 工具，能力入口会拒绝这两项操作。技术支持范围不改变 `enabled`、`blocked` 或 `duplicateOfLocal`。
+macOS 支持检查、探测、npm 更新、配置写入、停止 app-server 和 PATH 修复；当前独立安装与清理依赖 GNU/Linux 工具，能力入口会拒绝这两项操作。技术支持范围不改变 `enabled`、`blocked` 或 `duplicateOfLocal`。
 
 ### 输出编码
 
@@ -99,7 +99,7 @@ source <(curl -sSL https://example.com/setup_proxy.sh) >/dev/null 2>&1 || true
 server/
   index.mjs       API / SSE / 静态托管
   hosts.mjs       主机清单、屏蔽与同机禁用
-  tools.mjs       检查 / 更新 / 重启 / catalog 推送
+  tools.mjs       检查 / 更新 / 停止 app-server / catalog 推送
   install.mjs     独立安装、版本与资产解析、自动更新配置
   maintenance.mjs 清理与 PATH 修复
   catalogs.mjs    模型 catalog 存储、校验、合并与优先级管理

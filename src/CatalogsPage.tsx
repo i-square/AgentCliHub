@@ -797,7 +797,7 @@ export default function CatalogsPage(props: {
               checked={restartAfter}
               onChange={(e) => setRestartAfter(e.target.checked)}
             />
-            <span>推送后重启 app-server（catalog 仅在启动时加载）</span>
+            <span>推送后停止 app-server（catalog 仅在 app-server 启动时加载，客户端下次连接时生效）</span>
           </label>
         </div>
         <div className="batchbar">

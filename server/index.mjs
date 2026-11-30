@@ -687,9 +687,9 @@ app.post("/api/hosts/:id/update", (req, res) => {
 
 
 app.post("/api/hosts/:id/restart-app-server", (req, res) =>
-  startTask(req, res, "restart", "重启 app-server", async (host, onData) => {
+  startTask(req, res, "restart", "停止 app-server", async (host, onData) => {
     await restartAppServer(host, onData);
-    return "app-server 已重启";
+    return "app-server 已停止，客户端下次连接时自动拉起";
   })
 );
 
