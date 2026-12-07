@@ -172,6 +172,16 @@ export interface CcModelPickerEntry {
   /** 来源 catalog 文件的 key（oai / glm / kimi / deepseek / 自定义名） */
   vendor: string;
   defaultChecked: boolean;
+  /** 该模型在 Claude Code 中的上下文（1M 模型 = 1,000,000；未识别三方模型 = 200,000） */
+  contextWindow: number;
+  /** 本机 settings.json 中该模型当前的 autoCompactWindow，未设置为 null */
+  autoCompactWindow: number | null;
+  /** 从 Codex catalog 推导的 Codex 实际触发点 */
+  codexAutoCompactTrigger: number | null;
+  /** 从 Codex catalog 推导的 CC autoCompactWindow 建议值 */
+  suggestedAutoCompactWindow: number | null;
+  /** 建议值是否精确（未被 CC 上下文截断） */
+  suggestedExact: boolean;
 }
 
 export interface CcModelPickerOption {
@@ -184,6 +194,10 @@ export interface CcModelPickerResponse {
   models: CcModelPickerEntry[];
   current: CcModelPickerOption[];
   path: string;
+  /** settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW；存在时优先级高于 per-model */
+  globalAutoCompactWindow: string | null;
+  /** settings.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE */
+  pctOverride: string | null;
 }
 
 // ---------- 深度探测（M1） ----------

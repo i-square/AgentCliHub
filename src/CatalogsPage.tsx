@@ -34,6 +34,39 @@ function groupByVendor(models: CcModelPickerEntry[]) {
     .map(([vendor, ms]) => ({ vendor, label: VENDOR_LABELS[vendor] ?? vendor, models: ms }));
 }
 
+// 与 Claude Code 2.1.326 的实际公式保持一致：
+// threshold = autoCompactWindow - min(maxOutputTokens, 20000) - 13000
+const CC_COMPACT_RESERVE = 33000;
+
+/** 解析 900000 / 900k / 1M；空串返回 null，非法返回 "invalid" */
+function parseCompactWindowInput(raw: string): number | null | "invalid" {
+  const s = raw.trim();
+  if (!s) return null;
+  const m = /^(\d+(?:\.\d+)?)\s*([kKmM])?$/.exec(s);
+  if (!m) return "invalid";
+  const unit = m[2]?.toLowerCase();
+  const n = Math.round(Number(m[1]) * (unit === "m" ? 1_000_000 : unit === "k" ? 1_000 : 1));
+  if (!Number.isInteger(n) || n < 100000 || n > 1000000) return "invalid";
+  return n;
+}
+
+/** 输入合法时返回数字，空串返回 null；调用前应先通过 compactInputError 校验 */
+function compactValue(raw: string): number | null {
+  const v = parseCompactWindowInput(raw);
+  return typeof v === "number" ? v : null;
+}
+
+function compactTrigger(window: number): number {
+  return Math.max(0, window - CC_COMPACT_RESERVE);
+}
+
+function compactInputError(raw: string, ctx: number): string {
+  const v = parseCompactWindowInput(raw);
+  if (v === "invalid") return "需为 100000–1000000（可写 900k / 1M）";
+  if (v !== null && ctx > 0 && v > ctx) return `不能超过 CC 上下文 ${ctx.toLocaleString()}`;
+  return "";
+}
+
 /** 跟随 <html data-theme> 的编辑器明暗主题 */
 function useEffectiveTheme(): "light" | "dark" {
   const [theme, setTheme] = useState<"light" | "dark">(
@@ -116,6 +149,11 @@ export default function CatalogsPage(props: {
   const [pickerModels, setPickerModels] = useState<CcModelPickerEntry[]>([]);
   const [pickerChecked, setPickerChecked] = useState<Set<string>>(new Set());
   const [pickerSaving, setPickerSaving] = useState(false);
+  const [pickerCompactEnabled, setPickerCompactEnabled] = useState(false);
+  const [pickerCompactValues, setPickerCompactValues] = useState<Record<string, string>>({});
+  const [pickerBulkWindow, setPickerBulkWindow] = useState("");
+  const [pickerGlobalWindow, setPickerGlobalWindow] = useState<string | null>(null);
+  const [pickerPctOverride, setPickerPctOverride] = useState<string | null>(null);
   const editorRef = useRef<{ name: string } | null>(null);
 
   const dirty = activeName !== null && content !== savedContent;
@@ -159,6 +197,15 @@ export default function CatalogsPage(props: {
       setPickerChecked(
         new Set(data.models.filter((m) => (hasAny ? configured.has(m.slug) : m.defaultChecked)).map((m) => m.slug))
       );
+      setPickerCompactEnabled(false);
+      setPickerCompactValues(
+        Object.fromEntries(
+          data.models.map((m) => [m.slug, m.autoCompactWindow == null ? "" : String(m.autoCompactWindow)])
+        )
+      );
+      setPickerBulkWindow("");
+      setPickerGlobalWindow(data.globalAutoCompactWindow);
+      setPickerPctOverride(data.pctOverride);
       setPickerScope(scope);
       setPickerOpen(true);
     } catch (e) {
@@ -173,7 +220,13 @@ export default function CatalogsPage(props: {
       const options: CcModelPickerOption[] = pickerModels
         .filter((m) => pickerChecked.has(m.slug))
         .map((m) => ({ model: m.model, label: m.displayName, description: m.description }));
-      for (const h of pickerTargets) await api.applyCcPicker(h.id, options);
+      const compactTargets = pickerModels.filter((m) => pickerChecked.has(m.slug) && m.vendor !== "oai");
+      const autoCompactWindows = pickerCompactEnabled && compactTargets.length
+        ? (Object.fromEntries(
+            compactTargets.map((m) => [m.slug, compactValue(pickerCompactValues[m.slug] ?? "")])
+          ) as Record<string, number | null>)
+        : undefined;
+      for (const h of pickerTargets) await api.applyCcPicker(h.id, options, autoCompactWindows);
       setPickerOpen(false);
     } catch (e) {
       alert((e as Error).message);
@@ -387,6 +440,46 @@ export default function CatalogsPage(props: {
           : enabledHosts,
     [pickerScope, enabledHosts, selectedEnabled]
   );
+
+  const pickerCompactTargets = useMemo(
+    () => pickerModels.filter((m) => pickerChecked.has(m.slug) && m.vendor !== "oai"),
+    [pickerModels, pickerChecked]
+  );
+  const pickerCompactErrors = useMemo(
+    () =>
+      pickerCompactEnabled
+        ? pickerCompactTargets.filter((m) => compactInputError(pickerCompactValues[m.slug] ?? "", m.contextWindow))
+        : [],
+    [pickerCompactEnabled, pickerCompactTargets, pickerCompactValues]
+  );
+
+  const applyBulkCompact = () => {
+    const v = parseCompactWindowInput(pickerBulkWindow);
+    if (typeof v !== "number") {
+      alert("批量压缩窗口需为 100000–1000000（可写 512k / 1M）");
+      return;
+    }
+    setPickerCompactValues((prev) => {
+      const next = { ...prev };
+      for (const m of pickerCompactTargets) next[m.slug] = String(v);
+      return next;
+    });
+  };
+
+  const applyAllSuggestions = () => {
+    setPickerCompactValues((prev) => {
+      const next = { ...prev };
+      for (const m of pickerCompactTargets) {
+        if (m.suggestedAutoCompactWindow != null) next[m.slug] = String(m.suggestedAutoCompactWindow);
+      }
+      return next;
+    });
+  };
+
+  const applySuggestion = (m: CcModelPickerEntry) => {
+    if (m.suggestedAutoCompactWindow == null) return;
+    setPickerCompactValues((prev) => ({ ...prev, [m.slug]: String(m.suggestedAutoCompactWindow) }));
+  };
 
   const pushBatch = async (targets: Host[]) => {
     setPushBusy(true);
@@ -728,12 +821,13 @@ export default function CatalogsPage(props: {
         <div className="modal-mask" onClick={() => setPickerOpen(false)}>
           <div className="modal picker-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <h3>配置 Claude Code 模型选择器</h3>
+              <h3>配置 Claude Code 模型选择器与压缩窗口</h3>
               <button className="ghost" onClick={() => setPickerOpen(false)}>关闭</button>
             </div>
             <div className="modal-body">
               <p className="muted picker-hint">
-                勾选的模型写入目标主机 ~/.claude/settings.json 的 modelPicker.options；不属于 catalog 的手工条目会保留，覆盖前自动备份为 settings.json.bak。OpenAI（GPT）默认不勾选。
+                勾选的模型写入目标主机 ~/.claude/settings.json 的 modelPicker.options；下方可选同时为三方模型写入 modelSettings.&lt;模型&gt;.autoCompactWindow。
+                不属于 catalog 的手工条目会保留，覆盖前自动备份为 settings.json.bak。OpenAI（GPT）默认不勾选。
               </p>
               {pickerModels.length === 0 && <p className="muted">暂无模型，请先拉取 catalog 文件。</p>}
               {groupByVendor(pickerModels).map(({ vendor, label, models: vms }) => {
@@ -773,12 +867,121 @@ export default function CatalogsPage(props: {
                   </div>
                 );
               })}
+
+              <div className="picker-compact">
+                <label className="picker-vendor-label">
+                  <input
+                    type="checkbox"
+                    checked={pickerCompactEnabled}
+                    onChange={(e) => setPickerCompactEnabled(e.target.checked)}
+                  />
+                  <strong>同时配置三方模型的自动压缩窗口</strong>
+                  <span className="muted">modelSettings.&lt;模型&gt;.autoCompactWindow</span>
+                </label>
+                {pickerCompactEnabled && (
+                  <>
+                    <p className="muted picker-hint">
+                      窗口不是最终触发点：Claude Code 实际在「窗口 − 20K 输出预留 − 13K buffer」处压缩。
+                      初始值来自本机 settings.json；写入会覆盖目标机选中模型的同名设置，未勾选模型和其它字段保持不变。
+                      留空 = 移除该模型的覆盖，跟随 Claude Code 默认。
+                    </p>
+                    {pickerGlobalWindow && (
+                      <p className="picker-warning">
+                        检测到全局 CLAUDE_CODE_AUTO_COMPACT_WINDOW={pickerGlobalWindow}，它的优先级高于 modelSettings，per-model 设置不会生效。
+                      </p>
+                    )}
+                    {pickerPctOverride && (
+                      <p className="picker-warning">
+                        检测到 CLAUDE_AUTOCOMPACT_PCT_OVERRIDE={pickerPctOverride}，实际触发点会被进一步压低。
+                      </p>
+                    )}
+                    <div className="picker-compact-bulk">
+                      <span className="muted">批量设置</span>
+                      <input
+                        value={pickerBulkWindow}
+                        onChange={(e) => setPickerBulkWindow(e.target.value)}
+                        placeholder="900000 / 900k / 1M"
+                      />
+                      <button className="ghost" onClick={applyBulkCompact}>应用到已选模型</button>
+                      <button className="ghost" onClick={applyAllSuggestions}>全部用 Codex 推导值</button>
+                    </div>
+                    {pickerCompactTargets.length === 0 ? (
+                      <p className="muted">先勾选至少一个三方模型。</p>
+                    ) : (
+                      <table className="picker-model-table picker-compact-table">
+                        <thead>
+                          <tr>
+                            <th>模型</th>
+                            <th>CC 上下文</th>
+                            <th>压缩窗口</th>
+                            <th>实际触发</th>
+                            <th>Codex 推导</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {pickerCompactTargets.map((m) => {
+                            const raw = pickerCompactValues[m.slug] ?? "";
+                            const err = compactInputError(raw, m.contextWindow);
+                            const v = parseCompactWindowInput(raw);
+                            const actual = typeof v === "number" ? compactTrigger(v) : null;
+                            return (
+                              <tr key={m.slug}>
+                                <td className="picker-slug"><code>{m.model}</code></td>
+                                <td className="muted">{m.contextWindow ? m.contextWindow.toLocaleString() : "未知"}</td>
+                                <td>
+                                  <input
+                                    className={err ? "input-error" : ""}
+                                    value={raw}
+                                    onChange={(e) =>
+                                      setPickerCompactValues((prev) => ({ ...prev, [m.slug]: e.target.value }))
+                                    }
+                                    placeholder="跟随默认"
+                                  />
+                                  {err && <div className="picker-input-error">{err}</div>}
+                                </td>
+                                <td className="muted">{actual == null ? "—" : `≈ ${actual.toLocaleString()}`}</td>
+                                <td>
+                                  {m.suggestedAutoCompactWindow == null ? (
+                                    <span className="muted">—</span>
+                                  ) : (
+                                    <button
+                                      className="ghost"
+                                      onClick={() => applySuggestion(m)}
+                                      title={`Codex 实际触发点 ${m.codexAutoCompactTrigger?.toLocaleString() ?? "未知"}`}
+                                    >
+                                      {m.suggestedAutoCompactWindow.toLocaleString()}{m.suggestedExact ? "" : "（近似）"}
+                                    </button>
+                                  )}
+                                  {m.codexAutoCompactTrigger != null && (
+                                    <div className="muted picker-compact-note">
+                                      Codex {m.codexAutoCompactTrigger.toLocaleString()}
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    )}
+                  </>
+                )}
+              </div>
+
               <div className="modal-actions picker-modal-actions">
                 <span className="muted">
                   已选 {pickerChecked.size} / {pickerModels.length} · 目标：{SCOPE_LABEL[pickerScope]}（{pickerTargets.length} 台：{pickerTargets.map((h) => h.name).join("、") || "无"}）
                 </span>
                 <button className="ghost" onClick={() => setPickerOpen(false)}>取消</button>
-                <button disabled={pickerSaving || pickerModels.length === 0 || pickerTargets.length === 0} onClick={applyPicker}>
+                <button
+                  disabled={
+                    pickerSaving ||
+                    pickerModels.length === 0 ||
+                    pickerTargets.length === 0 ||
+                    pickerCompactErrors.length > 0
+                  }
+                  onClick={applyPicker}
+                >
                   {pickerSaving ? "提交中…" : `写入 ${pickerTargets.length} 台`}
                 </button>
               </div>

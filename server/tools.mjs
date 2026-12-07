@@ -164,6 +164,111 @@ export async function checkHost(host, onData, catalogTarget = DEFAULT_CATALOG_TA
 
 const baseSlug = (model) => String(model).replace(/\[[^\]]*\]$/, "");
 
+// Claude Code 侧的实际触发点 = autoCompactWindow - 输出预留 - 13K buffer。
+// 三方模型默认 maxOutputTokens=32000，但输出预留最多只扣 20000，所以总预留是 33000。
+export const CC_OUTPUT_RESERVE = 20_000;
+export const CC_COMPACT_BUFFER = 13_000;
+export const CC_COMPACT_RESERVE = CC_OUTPUT_RESERVE + CC_COMPACT_BUFFER;
+export const CC_AUTO_COMPACT_MIN = 100_000;
+export const CC_AUTO_COMPACT_MAX = 1_000_000;
+// Claude Code 对未识别模型的默认上下文；带 [1m] 的模型按 1M 处理。
+export const CC_UNKNOWN_MODEL_CONTEXT = 200_000;
+
+/**
+ * 从 Codex catalog 条目推导 Claude Code 的 autoCompactWindow。
+ * Codex 实际触发点 = min(90% 或显式上限, effective_context_window_percent 硬上限)；
+ * Claude Code 在该窗口上还会再减 33000，所以反推窗口时要补回这部分。
+ */
+export function deriveCcAutoCompactWindow(model) {
+  const ctx = Number(model?.context_window ?? model?.max_context_window ?? 0);
+  if (!Number.isFinite(ctx) || ctx <= 0) return null;
+
+  const effRaw = Number(model?.effective_context_window_percent);
+  const eff = Number.isFinite(effRaw) && effRaw > 0 ? Math.min(effRaw, 100) : 95;
+  const auto90 = Math.floor(ctx * 0.9);
+  const explicitRaw = model?.auto_compact_token_limit;
+  const explicit = explicitRaw == null ? NaN : Number(explicitRaw);
+  const auto = Number.isFinite(explicit) && explicit >= 0 ? Math.min(explicit, auto90) : auto90;
+  const codexTrigger = Math.min(auto, Math.floor((ctx * eff) / 100));
+
+  // 模型名是否带 [1m] 由 buildModelPickerList 决定；这里对齐同一口径。
+  const ccContext = ctx >= CC_AUTO_COMPACT_MAX ? CC_AUTO_COMPACT_MAX : CC_UNKNOWN_MODEL_CONTEXT;
+  const suggestedWindow = Math.max(
+    CC_AUTO_COMPACT_MIN,
+    Math.min(codexTrigger + CC_COMPACT_RESERVE, ccContext, CC_AUTO_COMPACT_MAX)
+  );
+  return {
+    codexTrigger,
+    ccContext,
+    suggestedWindow,
+    // 未被 CC 上下文/最小值截断，补回预留后能精确回到 Codex 触发点
+    exact: suggestedWindow - CC_COMPACT_RESERVE === codexTrigger
+  };
+}
+
+/**
+ * 把 autoCompactWindows 合并进 settings.modelSettings：
+ * - 数字：写入/更新该模型的 autoCompactWindow，保留其它字段（如 effortLevel）
+ * - null：只移除 autoCompactWindow；对象空了就删掉该模型；modelSettings 空了就删掉整个字段
+ * - updates 为 undefined：完全不动
+ */
+export function mergeAutoCompactWindows(settings, updates) {
+  if (!updates) return settings;
+
+  const rawModelSettings = settings.modelSettings;
+  const modelSettings =
+    rawModelSettings && typeof rawModelSettings === "object" && !Array.isArray(rawModelSettings)
+      ? { ...rawModelSettings }
+      : {};
+  for (const [slug, value] of Object.entries(updates)) {
+    const current = modelSettings[slug];
+    const existing = current && typeof current === "object" && !Array.isArray(current) ? current : {};
+    if (value == null) {
+      const { autoCompactWindow: _omit, ...rest } = existing;
+      if (Object.keys(rest).length) modelSettings[slug] = rest;
+      else delete modelSettings[slug];
+    } else {
+      modelSettings[slug] = { ...existing, autoCompactWindow: value };
+    }
+  }
+
+  const next = { ...settings };
+  if (Object.keys(modelSettings).length) next.modelSettings = modelSettings;
+  else delete next.modelSettings;
+  return next;
+}
+
+/**
+ * 校验前端提交的 autoCompactWindows：
+ * key 必须是本次 options 里的模型；值为 null/"auto"（移除）或 100000–1000000 的整数；
+ * 且不能超过该模型在 Claude Code 里的上下文。
+ */
+export function normalizeAutoCompactWindows(input, allowedContextBySlug) {
+  if (input === undefined) return null;
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("autoCompactWindows 必须是对象");
+  }
+
+  const out = {};
+  for (const [slug, raw] of Object.entries(input)) {
+    if (!allowedContextBySlug.has(slug)) throw new Error(`未知模型：${slug}`);
+    if (raw === null || raw === "auto") {
+      out[slug] = null;
+      continue;
+    }
+    const n = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isInteger(n) || n < CC_AUTO_COMPACT_MIN || n > CC_AUTO_COMPACT_MAX) {
+      throw new Error(`${slug} 的自动压缩窗口必须是 ${CC_AUTO_COMPACT_MIN}–${CC_AUTO_COMPACT_MAX} 的整数`);
+    }
+    const ctx = allowedContextBySlug.get(slug) || 0;
+    if (ctx > 0 && n > ctx) {
+      throw new Error(`${slug} 在 Claude Code 中的上下文是 ${ctx}，压缩窗口不能超过它`);
+    }
+    out[slug] = n;
+  }
+  return out;
+}
+
 /**
  * 把勾选的 options 合并进 settings 对象的 modelPicker.options：
  * catalog 内的条目以 options 为准，catalog 之外的手工条目原样保留（排在后面）。
@@ -187,15 +292,18 @@ export function parseSettingsText(raw, where) {
 }
 
 /** 合并目标机 Claude 配置；读取失败一律中止，已有配置写回前备份为 .bak。 */
-export async function applyCcPickerToHost(host, { options, catalogSlugs }, onData = () => {}) {
+export async function applyCcPickerToHost(host, { options, catalogSlugs, autoCompactWindows }, onData = () => {}) {
   await requireCapability(host, "claudeSettings");
   const targetPath = "~/.claude/settings.json";
   const cur = await readText(host, targetPath);
   if (cur.state === "error") throw new Error(`读取 ${targetPath} 失败，已中止：${cur.reason}`);
-  const { settings, kept } = mergeModelPicker(parseSettingsText(cur.content ?? "", targetPath), options, catalogSlugs);
-  await writeTextAtomic(host, targetPath, JSON.stringify(settings, null, 2) + "\n", { backupSuffix: ".bak", onData });
-  onData(`${options.length} 个模型，保留 ${kept} 个手工条目\n`);
-  return { count: options.length, kept };
+  const parsed = parseSettingsText(cur.content ?? "", targetPath);
+  const { settings, kept } = mergeModelPicker(parsed, options, catalogSlugs);
+  const merged = mergeAutoCompactWindows(settings, autoCompactWindows);
+  await writeTextAtomic(host, targetPath, JSON.stringify(merged, null, 2) + "\n", { backupSuffix: ".bak", onData });
+  const compactCount = autoCompactWindows ? Object.keys(autoCompactWindows).length : 0;
+  onData(`${options.length} 个模型，保留 ${kept} 个手工条目${compactCount ? `，${compactCount} 个压缩窗口` : ""}\n`);
+  return { count: options.length, kept, compactCount };
 }
 
 /** 推送 catalog 后清除同目录的缓存；所有路径均在目标主机解释。 */

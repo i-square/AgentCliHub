@@ -5,7 +5,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, saveConfig, loadState, saveState } from "./store.mjs";
 import { buildHostList, buildEffectiveHostList, getHost } from "./hosts.mjs";
-import { TOOLS, checkHost, updateTool, restartAppServer, pushCatalog, catalogReadiness, applyCcPickerToHost } from "./tools.mjs";
+import {
+  TOOLS,
+  checkHost,
+  updateTool,
+  restartAppServer,
+  pushCatalog,
+  catalogReadiness,
+  applyCcPickerToHost,
+  deriveCcAutoCompactWindow,
+  normalizeAutoCompactWindows
+} from "./tools.mjs";
 import {
   OAI_NAME,
   listCatalogs,
@@ -402,13 +412,19 @@ function readCcSettings() {
 const ONE_M = 1_000_000;
 
 /** 合并后的 catalog 模型 → picker 条目；vendor 取自胜出的来源文件（oai/glm/kimi/自定义） */
-function buildModelPickerList(catalogSettings) {
+function buildModelPickerList(catalogSettings, ccSettings = {}) {
   const { catalog, winner } = mergeCatalogs(catalogSettings);
+  const modelSettings = ccSettings.modelSettings ?? {};
   return [...catalog.models]
     .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) || String(a.slug).localeCompare(String(b.slug)))
     .map((m) => {
       const vendor = catalogKey(winner.get(m.slug) ?? "") ?? "custom";
       const ctx = m.max_context_window ?? m.context_window ?? 0;
+      const derived = deriveCcAutoCompactWindow(m);
+      const current = modelSettings[m.slug];
+      const currentAuto = current && typeof current === "object" && Number.isInteger(current.autoCompactWindow)
+        ? current.autoCompactWindow
+        : null;
       return {
         slug: m.slug,
         // 1M 上下文模型需带 [1m] 后缀，Claude Code 才会按 1M 窗口处理
@@ -416,16 +432,28 @@ function buildModelPickerList(catalogSettings) {
         displayName: m.display_name ?? m.slug,
         description: m.description ?? "",
         vendor,
-        defaultChecked: vendor !== "oai" // GPT（OpenAI 内置 catalog）默认不勾选
+        defaultChecked: vendor !== "oai", // GPT（OpenAI 内置 catalog）默认不勾选
+        contextWindow: derived?.ccContext ?? (ctx || 0),
+        autoCompactWindow: currentAuto,
+        codexAutoCompactTrigger: derived?.codexTrigger ?? null,
+        suggestedAutoCompactWindow: derived?.suggestedWindow ?? null,
+        suggestedExact: derived?.exact ?? false
       };
     });
 }
 
 app.get("/api/cc-model-picker", (req, res) => {
   try {
-    const models = buildModelPickerList(loadConfig().catalog);
-    const current = readCcSettings().modelPicker?.options ?? [];
-    res.json({ models, current, path: CC_SETTINGS_PATH });
+    const settings = readCcSettings();
+    const models = buildModelPickerList(loadConfig().catalog, settings);
+    const current = settings.modelPicker?.options ?? [];
+    res.json({
+      models,
+      current,
+      path: CC_SETTINGS_PATH,
+      globalAutoCompactWindow: settings.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? null,
+      pctOverride: settings.env?.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? null
+    });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -437,10 +465,24 @@ app.post("/api/hosts/:id/cc-picker-apply", (req, res) => {
   if (!Array.isArray(options) || options.some((o) => !o || typeof o.model !== "string" || !o.model)) {
     return res.status(400).json({ error: "options 必须是含非空 model 的数组" });
   }
+  const picker = buildModelPickerList(loadConfig().catalog);
+  let autoCompactWindows;
+  try {
+    // 只允许为本次勾选的模型写阈值，避免一次请求顺手改到未选中的模型。
+    const selectedSlugs = new Set(
+      options.map((o) => String(o.model).replace(/\[[^\]]*\]$/, ""))
+    );
+    const allowedContext = new Map(
+      picker.filter((m) => selectedSlugs.has(m.slug)).map((m) => [m.slug, m.contextWindow])
+    );
+    autoCompactWindows = normalizeAutoCompactWindows(req.body?.autoCompactWindows, allowedContext);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
   startTask(req, res, "cc-picker-apply", "配置 Claude Code 模型选择器", async (host, onData) => {
-    const catalogSlugs = new Set(buildModelPickerList(loadConfig().catalog).map((m) => m.slug));
-    const r = await applyCcPickerToHost(host, { options, catalogSlugs }, onData);
-    return `已写入 ${r.count} 个模型（保留 ${r.kept} 个手工条目）`;
+    const catalogSlugs = new Set(picker.map((m) => m.slug));
+    const r = await applyCcPickerToHost(host, { options, catalogSlugs, autoCompactWindows }, onData);
+    return `已写入 ${r.count} 个模型（保留 ${r.kept} 个手工条目${r.compactCount ? `，${r.compactCount} 个压缩窗口` : ""}）`;
   });
 });
 

@@ -114,6 +114,13 @@ export const api = {
 
   // ----- Claude Code Model Picker -----
   getCcModelPicker: () => req<CcModelPickerResponse>("/api/cc-model-picker"),
-  applyCcPicker: (id: string, options: CcModelPickerOption[]) =>
-    req<{ taskId: string }>(`/api/hosts/${id}/cc-picker-apply`, json({ options }))
+  applyCcPicker: (
+    id: string,
+    options: CcModelPickerOption[],
+    autoCompactWindows?: Record<string, number | null>
+  ) =>
+    req<{ taskId: string }>(
+      `/api/hosts/${id}/cc-picker-apply`,
+      json(autoCompactWindows === undefined ? { options } : { options, autoCompactWindows })
+    )
 };
