@@ -38,7 +38,8 @@ const DEFAULT_CONFIG = {
   // 版本号统取：固定间隔检查（分钟），启动时按上次检查时间决定是否立即检查
   versions: { checkIntervalMinutes: 360 },
   // 外网出口：代理模板（透传 curl --proxy，支持 socks5h://[user:pass@]host:port）、GitHub 镜像前缀与 token
-  download: { proxy: "", githubMirror: "", githubToken: "" },
+  // cacheDir：hub 本机中转安装包缓存目录，支持 ~；空 = ~/.cache/agentclihub-dl
+  download: { proxy: "", githubMirror: "", githubToken: "", cacheDir: "" },
   catalog: {
     sourceUrl: "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json",
     targetPath: "~/.codex/models.json",

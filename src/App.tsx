@@ -659,6 +659,7 @@ function SettingsModal(props: {
   const [proxy, setProxy] = useState(props.config.download?.proxy ?? "");
   const [mirror, setMirror] = useState(props.config.download?.githubMirror ?? "");
   const [token, setToken] = useState(props.config.download?.githubToken ?? "");
+  const [cacheDir, setCacheDir] = useState(props.config.download?.cacheDir ?? "");
   const [toolsCfg, setToolsCfg] = useState({
     codex: { method: props.config.tools?.codex?.method ?? "standalone", channel: props.config.tools?.codex?.channel ?? "latest", installDir: props.config.tools?.codex?.installDir ?? "" },
     claude: { method: props.config.tools?.claude?.method ?? "standalone", channel: props.config.tools?.claude?.channel ?? "stable", installDir: props.config.tools?.claude?.installDir ?? "" }
@@ -682,7 +683,7 @@ function SettingsModal(props: {
       await api.saveSettings({
         excludePatterns: patterns.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
         versions: { checkIntervalMinutes: Number(intervalMin) || 360 },
-        download: { proxy, githubMirror: mirror, githubToken: token },
+        download: { proxy, githubMirror: mirror, githubToken: token, cacheDir },
         tools: toolsCfg,
         autoUpdate: auCfg
       });
@@ -735,7 +736,7 @@ function SettingsModal(props: {
       </fieldset>
 
       <fieldset className="field-group">
-        <legend>外网出口</legend>
+        <legend>下载与缓存</legend>
         <label className="field">
           <span>代理模板（透传 curl --proxy，留空直连；例 socks5h://127.0.0.1:8888，认证内嵌 socks5h://user:pass@host:port）</span>
           <input value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5h://127.0.0.1:8888" />
@@ -747,6 +748,10 @@ function SettingsModal(props: {
         <label className="field">
           <span>GitHub Token（可选，提高 api.github.com 限额；仅存本机 config.json）</span>
           <input type="password" value={token} onChange={(e) => setToken(e.target.value)} />
+        </label>
+        <label className="field">
+          <span>安装包缓存目录（hub 本机中转，目标机无法直连时用；留空默认 ~/.cache/agentclihub-dl）</span>
+          <input value={cacheDir} onChange={(e) => setCacheDir(e.target.value)} placeholder="/hdd2/agentclihub-dl" />
         </label>
       </fieldset>
 

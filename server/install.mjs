@@ -19,7 +19,17 @@ import { bashQuote as sq, pwshQuote as psq, bashPathExpr, windowsPathExpr, readT
 const GCS_BASE =
   "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
 const GH_DL = "https://github.com/openai/codex/releases/download";
-const DL_DIR = path.join(os.tmpdir(), "agentclihub-dl");
+
+/**
+ * hub 本机的中转安装包缓存目录（与目标机无关）：download.cacheDir，支持 ~ 展开；
+ * 留空默认 ~/.cache/agentclihub-dl（不用 os.tmpdir()，避免默认占用 / 或 /tmp 空间）。
+ */
+export function downloadCacheDir(config) {
+  const raw = String(config?.download?.cacheDir ?? "").trim();
+  if (!raw) return path.join(os.homedir(), ".cache", "agentclihub-dl");
+  if (raw === "~") return os.homedir();
+  return raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw;
+}
 
 // ---------- 配置与版本解析 ----------
 
@@ -204,6 +214,13 @@ async function ensureDownloaded(localFile, artifact, proxy, onData) {
   if (fs.existsSync(localFile) && (await sha256File(localFile)) === artifact.sha256) {
     onData("复用 hub 已有下载缓存\n");
     return;
+  }
+  const dir = path.dirname(localFile);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.accessSync(dir, fs.constants.W_OK);
+  } catch (e) {
+    throw new Error(`下载缓存目录不可用：${dir}（${e.message}）。请在设置「下载与缓存」中修改缓存目录`);
   }
   let task = inflightDownloads.get(localFile);
   if (task) {
@@ -682,7 +699,7 @@ curl -fsSLI --connect-timeout 8 --max-time 20 -o /dev/null ${sq(artifact.url)} &
 
   if (!direct) {
     // hub 下载 → 校验 → 中转推送
-    const localFile = path.join(DL_DIR, `${tool}-${version}-${artifact.target ?? artifact.platformKey}.${artifact.kind === "zip" ? "zip" : artifact.kind === "tar.gz" ? "tar.gz" : "bin"}`);
+    const localFile = path.join(downloadCacheDir(config), `${tool}-${version}-${artifact.target ?? artifact.platformKey}.${artifact.kind === "zip" ? "zip" : artifact.kind === "tar.gz" ? "tar.gz" : "bin"}`);
     await ensureDownloaded(localFile, artifact, config.download?.proxy ?? "", onData);
     if (hubTransfer.isFull()) onData("[queue] hub 传输名额已满，排队等待…\n");
     await hubTransfer.run(() => putFile(host, localFile, pkgRel, { onData }));
@@ -783,7 +800,7 @@ echo "__INSTALL_OK__"`;
 
 /** Windows 本机/SSH 安装：hub 校验安装包，SSH Windows 经 stdin 接收原始二进制。 */
 async function installWindows(host, tool, version, artifact, installDir, config, onData) {
-  const localFile = path.join(DL_DIR, `${tool}-${version}-${artifact.target ?? artifact.platformKey}.${artifact.kind === "zip" ? "zip" : artifact.kind === "tar.gz" ? "tar.gz" : "bin"}`);
+  const localFile = path.join(downloadCacheDir(config), `${tool}-${version}-${artifact.target ?? artifact.platformKey}.${artifact.kind === "zip" ? "zip" : artifact.kind === "tar.gz" ? "tar.gz" : "bin"}`);
   await ensureDownloaded(localFile, artifact, config.download?.proxy ?? "", onData);
 
   const pkgPath = tool === "codex" ? "~/.codex/packages/standalone/.install-hub/pkg.tar.gz" : "~/.local/share/claude/.install-hub/pkg.bin";

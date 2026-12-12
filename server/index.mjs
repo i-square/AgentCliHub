@@ -173,7 +173,7 @@ app.put("/api/settings", (req, res) => {
     if (typeof autoUpdate.claude?.disableAutoUpdater === "boolean") config.autoUpdate.claude.disableAutoUpdater = autoUpdate.claude.disableAutoUpdater;
   }
   if (download && typeof download === "object") {
-    for (const k of ["proxy", "githubMirror", "githubToken"]) {
+    for (const k of ["proxy", "githubMirror", "githubToken", "cacheDir"]) {
       if (typeof download[k] === "string") config.download[k] = download[k].trim();
     }
   }

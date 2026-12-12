@@ -101,8 +101,8 @@ export interface Config {
   catalog: CatalogSettings;
   /** 版本号统取：固定检查间隔（分钟） */
   versions: { checkIntervalMinutes: number };
-  /** 外网出口：代理模板 / GitHub 镜像前缀 / token */
-  download: { proxy: string; githubMirror: string; githubToken: string };
+  /** 外网出口：代理模板 / GitHub 镜像前缀 / token；cacheDir=hub 本机中转包缓存目录（空=默认） */
+  download: { proxy: string; githubMirror: string; githubToken: string; cacheDir: string };
   /** 工具安装策略（method=standalone 默认 / npm 兜底；installDir 空=~/.local/bin；channel=stable|latest|prerelease|版本号） */
   tools: Record<"codex" | "claude", { method: "standalone" | "npm"; installDir: string; channel: string }>;
   /** 官方自动更新接管（默认全禁，hub 统一更新） */

@@ -1,8 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import { runProcess } from "./exec.mjs";
-import { buildWindowsInstallScript, buildBashInstallScript, editClaudeSettings, editCodexConfigToml, installTool, preflight } from "./install.mjs";
+import { buildWindowsInstallScript, buildBashInstallScript, downloadCacheDir, editClaudeSettings, editCodexConfigToml, installTool, preflight } from "./install.mjs";
 import { bashPathExpr } from "./hostFiles.mjs";
+
+test("hub 下载缓存目录：默认不落 /tmp，支持配置与 ~ 展开", () => {
+  assert.equal(downloadCacheDir({}), path.join(os.homedir(), ".cache", "agentclihub-dl"));
+  assert.equal(downloadCacheDir({ download: { cacheDir: "  " } }), path.join(os.homedir(), ".cache", "agentclihub-dl"));
+  assert.equal(downloadCacheDir({ download: { cacheDir: "/hdd2/agentclihub-dl" } }), "/hdd2/agentclihub-dl");
+  assert.equal(downloadCacheDir({ download: { cacheDir: "~/dl-cache" } }), path.join(os.homedir(), "dl-cache"));
+  assert.equal(downloadCacheDir({ download: { cacheDir: "~" } }), os.homedir());
+});
 
 test("Windows 安装脚本按目标机展开目录，传输后先校验再解包", () => {
   const artifact = { sha256: "a".repeat(64), target: "x86_64-pc-windows-msvc" };

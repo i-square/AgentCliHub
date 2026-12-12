@@ -38,7 +38,7 @@ export const api = {
     versions?: { checkIntervalMinutes?: number };
     tools?: Partial<Record<"codex" | "claude", Partial<Config["tools"]["codex"]>>>;
     autoUpdate?: { codex?: Partial<Config["autoUpdate"]["codex"]>; claude?: Partial<Config["autoUpdate"]["claude"]> };
-    download?: { proxy?: string; githubMirror?: string; githubToken?: string };
+    download?: { proxy?: string; githubMirror?: string; githubToken?: string; cacheDir?: string };
   }) =>
     req<{ ok: true }>("/api/settings", {
       method: "PUT",
