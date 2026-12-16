@@ -25,7 +25,7 @@ export interface Host {
   /** 强制走 hub 中转下载（直连慢/不通的内网主机） */
   preferRelay: boolean;
   /** 技术支持范围；未探测时缺省，与屏蔽、同机禁用和在线状态分离。 */
-  capabilities?: Partial<Record<"check" | "probe" | "standaloneInstall" | "npmUpdate" | "autoUpdate" | "catalogPush" | "claudeSettings" | "restart" | "cleanup" | "pathRepair", { supported: boolean; reason: string }>>;
+  capabilities?: Partial<Record<"check" | "probe" | "standaloneInstall" | "npmUpdate" | "autoUpdate" | "catalogPush" | "claudeSettings" | "restart" | "cleanup" | "daemonUpdate" | "pathRepair", { supported: boolean; reason: string }>>;
 }
 
 export interface HostState {
@@ -110,6 +110,8 @@ export interface Config {
     codex: { startupCheck: boolean; daemonAutoStart: boolean; daemonAutoUpdate: boolean; daemonIntervalMinutes: number };
     claude: { disableAutoUpdater: boolean };
   };
+  /** hub 维护策略：更新 Codex CLI 后用 --from-cli 同步 app-server daemon */
+  daemon: { syncAfterCliUpdate: boolean };
 }
 
 export interface HostsResponse {

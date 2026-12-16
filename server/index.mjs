@@ -36,10 +36,10 @@ import {
 import { VENDOR_KEYS, maskKeys, saveCatalogKeys, pullVendorCatalog } from "./catalogSources.mjs";
 import { TaskManager } from "./tasks.mjs";
 import { refreshVersions, startVersionScheduler, versionsConfig } from "./versions.mjs";
-import { probeHost } from "./probe.mjs";
+import { refreshProbeState } from "./probe.mjs";
 import { detectLocalPlatform, platformLabel } from "./platform.mjs";
 import { installTool, preflight, resolveToolConfig, resolveVersionSpec, isValidVersionSpec, applyAutoUpdate } from "./install.mjs";
-import { cleanupTool, repairPath } from "./maintenance.mjs";
+import { cleanupTool, repairPath, updateCodexDaemon } from "./maintenance.mjs";
 import { getKnownRuntime } from "./hostShell.mjs";
 import { capabilitiesFor } from "./capabilities.mjs";
 
@@ -176,6 +176,9 @@ app.put("/api/settings", (req, res) => {
     for (const k of ["proxy", "githubMirror", "githubToken", "cacheDir"]) {
       if (typeof download[k] === "string") config.download[k] = download[k].trim();
     }
+  }
+  if (typeof req.body?.daemon?.syncAfterCliUpdate === "boolean") {
+    config.daemon.syncAfterCliUpdate = req.body.daemon.syncAfterCliUpdate;
   }
   saveConfig(config);
   res.json({ ok: true });
@@ -520,14 +523,23 @@ app.post("/api/tool-versions/refresh", async (req, res) => {
 
 /** 深度探测一台主机并写入 state（单机探测与全部探测共用） */
 async function runProbe(host, onData) {
-  const result = await probeHost(host, onData);
-  saveHostState(host, { probe: result });
+  const result = await refreshProbeState(host, onData);
   const codexN = result.candidates.filter((c) => c.tool === "codex").length;
   const claudeN = result.candidates.filter((c) => c.tool === "claude").length;
   return `探测完成：codex 候选 ${codexN} 个，claude 候选 ${claudeN} 个`;
 }
 
 app.post("/api/hosts/:id/probe", (req, res) => startTask(req, res, "probe", "深度探测", runProbe));
+
+/** 写操作完成后刷新候选快照；探测失败只告警，不影响已完成的写操作。 */
+async function refreshProbeQuietly(host, onData) {
+  onData("[probe] 重新探测刷新候选…\n");
+  try {
+    await refreshProbeState(host, onData);
+  } catch (e) {
+    onData(`[warn] 重新探测失败（候选列表需手动刷新）：${e.message}\n`);
+  }
+}
 
 // 全部探测：对所有已启用主机并行发起探测（只读，不加主机锁）
 app.post("/api/probe-all", async (req, res) => {
@@ -576,10 +588,7 @@ async function runAutoUpdate(host, tools, onData) {
   const parts = [];
   for (const tool of tools) parts.push(await applyAutoUpdate(host, tool, config, onData));
   try {
-    const probe = await probeHost(host, () => {});
-    const st = loadState();
-    st.hosts[host.id] = { ...st.hosts[host.id], probe };
-    saveState(st);
+    await refreshProbeState(host);
   } catch (e) {
     onData(`[warn] 重新探测失败（不影响已写入的配置）：${e.message}\n`);
   }
@@ -618,9 +627,31 @@ app.post("/api/hosts/:id/cleanup", (req, res) => {
   if (!TOOLS[tool]) return res.status(400).json({ error: "tool 必须是 codex 或 claude" });
   const keep = Number.isInteger(req.body?.keep) && req.body.keep >= 0 ? req.body.keep : 2;
   startTask(req, res, "cleanup", `清理 ${TOOLS[tool].label} 旧版本`, async (host, onData) => {
-    return await cleanupTool(host, tool, keep, onData, resolveToolConfig(loadConfig(), host, tool).installDir);
+    const summary = await cleanupTool(host, tool, keep, onData, resolveToolConfig(loadConfig(), host, tool).installDir);
+    // 清理改变了版本库内容；立即重探测，让候选列表反映删除后的结果（无需手动「全部探测」）
+    await refreshProbeQuietly(host, onData);
+    return summary;
   });
 });
+
+// 清理 codex app-server daemon 的旧包（桌面端 SSH 复用 daemon 槽位，旧包会累积）
+app.post("/api/hosts/:id/cleanup-daemon", (req, res) => {
+  const keep = Number.isInteger(req.body?.keep) && req.body.keep >= 0 ? req.body.keep : 2;
+  startTask(req, res, "cleanup-daemon", "清理 app-server daemon 旧版本", async (host, onData) => {
+    const summary = await cleanupTool(host, "codex", keep, onData, resolveToolConfig(loadConfig(), host, "codex").installDir, "daemon");
+    await refreshProbeQuietly(host, onData);
+    return summary;
+  });
+});
+
+// 用当前 standalone CLI 包更新 daemon 槽位，修复 CLI / app-server 版本不一致
+app.post("/api/hosts/:id/daemon-update", (req, res) =>
+  startTask(req, res, "daemon-update", "更新 app-server daemon", async (host, onData) => {
+    const summary = await updateCodexDaemon(host, onData);
+    await refreshProbeQuietly(host, onData);
+    return summary;
+  })
+);
 
 app.post("/api/hosts/:id/path-repair", (req, res) => {
   const tool = req.body?.tool;
@@ -667,7 +698,7 @@ app.get("/api/tasks/:id", (req, res) => {
 });
 
 /** 同一主机上必须串行的写操作（共用暂存目录 / current 链接 / 配置文件） */
-const HOST_EXCLUSIVE = new Set(["install", "update", "cleanup", "path-repair", "auto-update", "cc-picker-apply", "catalog-push"]);
+const HOST_EXCLUSIVE = new Set(["install", "update", "cleanup", "cleanup-daemon", "daemon-update", "path-repair", "auto-update", "cc-picker-apply", "catalog-push"]);
 
 /** 启动一个后台任务并立即返回任务 id */
 function startTask(req, res, action, label, run) {
@@ -719,6 +750,8 @@ app.post("/api/hosts/:id/update", (req, res) => {
       onData("[update] 生效策略: npm\n");
       const r = await updateTool(host, tool, onData);
       summary = `${TOOLS[tool].label} 已更新${r.retried ? "（rename 失败已自动清理重试）" : ""}`;
+      // npm 更新改变了候选版本；刷新快照，避免候选列表继续显示旧版本
+      await refreshProbeQuietly(host, onData);
     }
     // 更新成功后立刻重新检查，刷新版本快照
     const status = await checkHost(host, () => {}, config.catalog.targetPath);

@@ -4,6 +4,7 @@ import os from "node:os";
 import { runHostPwsh, runHostBash } from "./hostShell.mjs";
 import { requireCapability } from "./capabilities.mjs";
 import { detectLocalPlatform, platformLabel } from "./platform.mjs";
+import { loadState, saveState } from "./store.mjs";
 
 const PROBE_TIMEOUT_MS = 120_000;
 
@@ -348,4 +349,17 @@ export async function probeHost(host, onData = () => {}) {
   }
   onData(`[probe] 发现 ${parsed.candidates.length} 个安装候选，PATH 条目 ${parsed.pathEntries.length} 个\n`);
   return parsed;
+}
+
+/**
+ * 探测并写回候选快照。写操作（安装 / 更新 / 清理）完成后调用，
+ * 让 UI 的候选列表立即反映磁盘现状，无需再手动「全部探测」。
+ * @returns {Promise<object>} 探测结果
+ */
+export async function refreshProbeState(host, onData = () => {}) {
+  const probe = await probeHost(host, onData);
+  const st = loadState();
+  st.hosts[host.id] = { ...st.hosts[host.id], probe };
+  saveState(st);
+  return probe;
 }

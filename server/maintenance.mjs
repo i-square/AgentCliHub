@@ -16,26 +16,171 @@ const dataDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "d
  * @param {"codex"|"claude"} tool
  * @param {number} keep 保留的最新版本数（不含 current 指向的）
  * @param {string} installDir 该主机该工具实际生效的入口目录（用于定位 claude 的 current）
+ * @param {"cli"|"daemon"} scope cli=standalone CLI 版本库；daemon=codex app-server daemon 版本库
  */
-export async function cleanupTool(host, tool, keep = 2, onData = () => {}, installDir = "~/.local/bin") {
+export async function cleanupTool(host, tool, keep = 2, onData = () => {}, installDir = "~/.local/bin", scope = "cli") {
+  if (scope === "daemon" && tool !== "codex") throw new Error("只有 codex 有 app-server daemon");
   const runtime = await requireCapability(host, "cleanup");
-  const script = runtime.family === "windows" ? windowsCleanupScript(tool, keep, installDir) : bashCleanupScript(tool, keep, installDir);
+  const script = runtime.family === "windows"
+    ? windowsCleanupScript(tool, keep, installDir, scope)
+    : bashCleanupScript(tool, keep, installDir, scope);
   const r = runtime.family === "windows"
     ? await runHostPwsh(host, script, { onData, timeoutMs: 120_000 })
     : await runHostBash(host, script, { onData, timeoutMs: 120_000 });
   if (r.code !== 0) throw new Error("清理失败，详见日志");
-  return "清理完成";
+  return scope === "daemon" ? "daemon 旧版本清理完成" : "清理完成";
+}
+
+// ---------- app-server daemon 更新 ----------
+
+/**
+ * 用当前 standalone CLI 的包覆盖 daemon 槽位（`--from-cli`）。
+ * daemon 的版本必须与 CLI 对齐：桌面端通过 SSH 连接时复用已有 daemon 包，
+ * 旧 daemon 会导致 app-server 协议版本落后，连接失败。
+ * `--from-cli` 直接复制本机 CLI 包，不依赖目标机外网。
+ */
+export async function updateCodexDaemon(host, onData = () => {}) {
+  const runtime = await requireCapability(host, "daemonUpdate");
+  const script = runtime.family === "windows" ? windowsDaemonUpdateScript() : bashDaemonUpdateScript();
+  const r = runtime.family === "windows"
+    ? await runHostPwsh(host, script, { onData, timeoutMs: 600_000 })
+    : await runHostBash(host, script, { onData, timeoutMs: 600_000 });
+  if (r.code !== 0 || !r.output.includes("__DAEMON_UPDATE_OK__")) throw new Error("daemon 更新失败，详见日志");
+  return r.output.includes("跳过更新") ? "daemon 已与 CLI 同版本" : "daemon 已更新为当前 CLI 版本";
+}
+
+/** Linux/macOS：记录运行状态 → 用 CLI 包更新 daemon → 恢复原运行状态。 */
+export function bashDaemonUpdateScript() {
+  return `set -u
+CLI="$HOME/.codex/packages/standalone/current/bin/codex"
+[ -x "$CLI" ] || { echo "未找到 standalone codex：$CLI" >&2; exit 1; }
+[ -d "$HOME/.codex/packages/app-server-daemon" ] || { echo "未发现 app-server daemon 版本库，请先由桌面端 SSH 连接触发 bootstrap" >&2; exit 1; }
+DAEMON_CLI="$HOME/.codex/packages/app-server-daemon/current/bin/codex"
+if [ -x "$DAEMON_CLI" ]; then
+  cli_v=$("$CLI" --version 2>/dev/null | head -n1)
+  daemon_v=$("$DAEMON_CLI" --version 2>/dev/null | head -n1)
+  if [ -n "$cli_v" ] && [ "$cli_v" = "$daemon_v" ]; then
+    echo "daemon 已与 CLI 同版本（$cli_v），跳过更新"
+    echo "__DAEMON_UPDATE_OK__"
+    exit 0
+  fi
+fi
+echo "CLI: $("$CLI" --version 2>&1 | head -n1)"
+before=$("$CLI" app-server daemon version 2>/dev/null || true)
+printf '%s\\n' "$before" | sed 's/^/  /'
+case "$before" in *'"status"'*'"running"'*) was_running=1 ;; *) was_running=0 ;; esac
+echo "daemon update --from-cli（可能中断正在运行的 app-server）"
+"$CLI" app-server daemon update --from-cli --yes || { echo "daemon update 失败" >&2; exit 1; }
+after=$("$CLI" app-server daemon version 2>/dev/null || true)
+printf '%s\\n' "$after" | sed 's/^/  /'
+if [ "$was_running" = 1 ]; then
+  case "$after" in
+    *'"status"'*'"running"'*) ;;
+    *) echo "恢复 daemon 运行状态…"; "$CLI" app-server daemon start || echo "[warn] daemon start 失败" >&2 ;;
+  esac
+fi
+echo "__DAEMON_UPDATE_OK__"`;
+}
+
+/**
+ * Windows：同上，入口为 current/bin/codex.exe。
+ * Windows 上 codex 拒绝在管理员会话中启动/更新 daemon（UAC 提权保护），
+ * 而 Windows OpenSSH 的管理员账号常拿到提权 token。此时改用一个
+ * `RunLevel Limited` 的当前用户计划任务执行更新，结束后自动清理任务与临时文件。
+ */
+export function windowsDaemonUpdateScript() {
+  return `
+$ErrorActionPreference = 'Stop'
+$cli = Join-Path $HOME '.codex/packages/standalone/current/bin/codex.exe'
+if (-not (Test-Path -LiteralPath $cli)) { throw '未找到 standalone codex（~/.codex/packages/standalone/current/bin/codex.exe）' }
+if (-not (Test-Path -LiteralPath (Join-Path $HOME '.codex/packages/app-server-daemon'))) { throw '未发现 app-server daemon 版本库，请先由桌面端 SSH 连接触发 bootstrap' }
+$daemonCli = Join-Path $HOME '.codex/packages/app-server-daemon/current/bin/codex.exe'
+if (Test-Path -LiteralPath $daemonCli) {
+  $cliV = ((& $cli --version 2>&1 | Select-Object -First 1) -join ' ')
+  $daemonV = ((& $daemonCli --version 2>&1 | Select-Object -First 1) -join ' ')
+  if ($cliV -and $cliV -eq $daemonV) {
+    Write-Output ('daemon 已与 CLI 同版本（' + $cliV + '），跳过更新')
+    Write-Output '__DAEMON_UPDATE_OK__'
+    exit 0
+  }
+}
+Write-Output ("CLI: " + ((& $cli --version 2>&1 | Select-Object -First 1) -join ' '))
+$before = (& $cli app-server daemon version 2>&1 | Out-String)
+Write-Output $before
+$wasRunning = $before -match '"status"\\s*:\\s*"running"'
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$elevated = (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+if (-not $elevated) {
+  Write-Output 'daemon update --from-cli（可能中断正在运行的 app-server）'
+  & $cli app-server daemon update --from-cli --yes 2>&1 | ForEach-Object { Write-Output $_ }
+  if ($LASTEXITCODE -ne 0) { throw ('daemon update 失败，exit=' + $LASTEXITCODE) }
+  if ($wasRunning) { & $cli app-server daemon start 2>&1 | ForEach-Object { Write-Output $_ } }
+} else {
+  Write-Output '当前会话为管理员权限；改用有限权限计划任务执行 daemon update…'
+  $tag = [guid]::NewGuid().ToString('N')
+  $dir = Join-Path $env:TEMP ('ach-daemon-' + $tag)
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  $log = Join-Path $dir 'update.log'
+  $script = Join-Path $dir 'update.ps1'
+  $lines = @(
+    '$ErrorActionPreference = ''Continue''',
+    ('$cli = "' + $cli + '"'),
+    ('$log = "' + $log + '"'),
+    '& $cli app-server daemon update --from-cli --yes 2>&1 | Out-File -LiteralPath $log -Encoding utf8',
+    '$code = $LASTEXITCODE',
+    '& $cli app-server daemon version 2>&1 | Out-File -LiteralPath $log -Append -Encoding utf8'
+  )
+  if ($wasRunning) { $lines += '& $cli app-server daemon start 2>&1 | Out-File -LiteralPath $log -Append -Encoding utf8' }
+  $lines += 'Add-Content -LiteralPath $log -Value ("__EXIT=" + $code)'
+  Set-Content -LiteralPath $script -Value $lines -Encoding utf8
+
+  $name = 'AgentCliHub-daemon-' + $tag
+  $pwsh = Join-Path $PSHOME 'pwsh.exe'
+  $action = New-ScheduledTaskAction -Execute $pwsh -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script + '"')
+  $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
+  Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Force | Out-Null
+  $text = ''
+  try {
+    Start-ScheduledTask -TaskName $name
+    $deadline = (Get-Date).AddSeconds(420)
+    while ((Get-Date) -lt $deadline) {
+      Start-Sleep -Seconds 2
+      if (Test-Path -LiteralPath $log) { $text = [string](Get-Content -LiteralPath $log -Raw) }
+      if ($text -match '__EXIT=') { break }
+      if ((Get-ScheduledTask -TaskName $name).State -eq 'Ready') { break }
+    }
+  } finally {
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if ($text) { Write-Output $text }
+  if ($text -notmatch '__EXIT=0') { throw 'daemon update 失败（有限权限计划任务），详见上方日志' }
+}
+
+$after = (& $cli app-server daemon version 2>&1 | Out-String)
+Write-Output $after
+if ($wasRunning -and ($after -notmatch '"status"\\s*:\\s*"running"')) {
+  Write-Output '[warn] daemon 未能恢复运行，请检查计划任务日志'
+}
+Write-Output '__DAEMON_UPDATE_OK__'`;
 }
 
 /** Linux 清理：只删版本库下的项，跳过 current 指向、最新 N 个与运行中进程占用 */
-function bashCleanupScript(tool, keep, installDir) {
-  const listDir = tool === "codex"
-    ? '"$HOME/.codex/packages/standalone/releases"'
-    : '"$HOME/.local/share/claude/versions"';
+export function bashCleanupScript(tool, keep, installDir, scope = "cli") {
+  const daemon = scope === "daemon";
+  const listDir = daemon
+    ? '"$HOME/.codex/packages/app-server-daemon/releases"'
+    : tool === "codex"
+      ? '"$HOME/.codex/packages/standalone/releases"'
+      : '"$HOME/.local/share/claude/versions"';
   // codex 的 current 是固定链接；claude 的 current 是实际生效 installDir 下入口链接的指向
-  const currentExpr = tool === "codex"
-    ? 'readlink -f "$HOME/.codex/packages/standalone/current" 2>/dev/null'
-    : `readlink -f ${bashPathExpr(installDir)}/claude 2>/dev/null`;
+  const currentExpr = daemon
+    ? 'readlink -f "$HOME/.codex/packages/app-server-daemon/current" 2>/dev/null'
+    : tool === "codex"
+      ? 'readlink -f "$HOME/.codex/packages/standalone/current" 2>/dev/null'
+      : `readlink -f ${bashPathExpr(installDir)}/claude 2>/dev/null`;
   return `set -eu
 KEEP=${keep}
 LIST=${listDir}
@@ -71,9 +216,14 @@ echo "__CLEANUP_OK__"`;
 }
 
 /** Windows 清理：路径始终在目标机展开。 */
-function windowsCleanupScript(tool, keep, installDir) {
-  const listDir = tool === "codex" ? "~/.codex/packages/standalone/releases" : "~/.local/share/claude/versions";
-  const currentPath = windowsPathExpr("~/.codex/packages/standalone/current");
+export function windowsCleanupScript(tool, keep, installDir, scope = "cli") {
+  const daemon = scope === "daemon";
+  const listDir = daemon
+    ? "~/.codex/packages/app-server-daemon/releases"
+    : tool === "codex"
+      ? "~/.codex/packages/standalone/releases"
+      : "~/.local/share/claude/versions";
+  const currentPath = windowsPathExpr(daemon ? "~/.codex/packages/app-server-daemon/current" : "~/.codex/packages/standalone/current");
   const claudeExe = `(Join-Path ${windowsPathExpr(installDir)} 'claude.exe')`;
   return `
 $ErrorActionPreference = 'Stop'

@@ -38,6 +38,7 @@ export const api = {
     versions?: { checkIntervalMinutes?: number };
     tools?: Partial<Record<"codex" | "claude", Partial<Config["tools"]["codex"]>>>;
     autoUpdate?: { codex?: Partial<Config["autoUpdate"]["codex"]>; claude?: Partial<Config["autoUpdate"]["claude"]> };
+    daemon?: Partial<Config["daemon"]>;
     download?: { proxy?: string; githubMirror?: string; githubToken?: string; cacheDir?: string };
   }) =>
     req<{ ok: true }>("/api/settings", {
@@ -59,6 +60,10 @@ export const api = {
   autoUpdateAll: () => req<{ taskIds: string[] }>("/api/auto-update-all", { method: "POST" }),
   cleanupTool: (id: string, tool: "codex" | "claude", keep = 2) =>
     req<{ taskId: string }>(`/api/hosts/${id}/cleanup`, json({ tool, keep })),
+  cleanupDaemon: (id: string, keep = 2) =>
+    req<{ taskId: string }>(`/api/hosts/${id}/cleanup-daemon`, json({ keep })),
+  updateDaemon: (id: string) =>
+    req<{ taskId: string }>(`/api/hosts/${id}/daemon-update`, { method: "POST" }),
   setToolsConfig: (hostIds: string[], tool: "codex" | "claude", method?: "standalone" | "npm", channel?: string) =>
     req<{ ok: true }>("/api/hosts/tools-config", {
       method: "PUT",

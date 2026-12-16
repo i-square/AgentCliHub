@@ -71,6 +71,35 @@ function getToolDisplay(state: HostState, tool: ToolId): ToolDisplay {
   return { current: "", installed: false };
 }
 
+/** 探测快照中是否存在该工具的 standalone 版本库（有才值得清理） */
+function hasCleanupTarget(state: HostState | undefined, tool: ToolId): boolean {
+  const probe = state?.probe;
+  if (!probe) return false;
+  if (tool === "codex" && probe.pkgRoots?.some((r) => r.sub === "standalone")) return true;
+  return probe.candidates.some((c) => c.tool === tool && c.method === "standalone-official");
+}
+
+/** 可清理旧版本的主机：能力支持，且探测显示存在版本库（未探测的主机先不纳入） */
+function cleanupTargets(hosts: Host[], state: Record<string, HostState>, tool: ToolId): Host[] {
+  return hosts.filter((h) => h.capabilities?.cleanup?.supported !== false && hasCleanupTarget(state[h.id], tool));
+}
+
+/** standalone codex 已安装（daemon 更新以它为包源） */
+function hasStandaloneCodex(state: HostState | undefined): boolean {
+  const probe = state?.probe;
+  if (!probe) return false;
+  return probe.pkgRoots?.some((r) => r.sub === "standalone") === true ||
+    probe.candidates.some((c) => c.tool === "codex" && c.method === "standalone-official");
+}
+
+/** app-server daemon 槽位存在（有旧包可清理） */
+function hasCodexDaemon(state: HostState | undefined): boolean {
+  const probe = state?.probe;
+  if (!probe) return false;
+  return probe.pkgRoots?.some((r) => r.sub === "app-server-daemon") === true ||
+    probe.candidates.some((c) => c.tool === "codex" && c.method === "standalone-daemon");
+}
+
 /** 主题：light / dark / system，持久化到 localStorage，作用于 <html data-theme> */
 function useTheme(): [ThemeMode, (m: ThemeMode) => void] {
   const [mode, setMode] = useState<ThemeMode>(() => {
@@ -180,7 +209,7 @@ export default function App() {
           next.set(t.id, { ...next.get(t.id), ...t });
           return next;
         });
-        if (t.status !== "running" && ["check", "update", "catalog-push", "probe", "install", "cleanup", "path-repair", "auto-update"].includes(t.action)) refreshHosts();
+        if (t.status !== "running" && ["check", "update", "catalog-push", "probe", "install", "cleanup", "cleanup-daemon", "daemon-update", "path-repair", "auto-update"].includes(t.action)) refreshHosts();
       }
     };
     return () => es.close();
@@ -194,6 +223,10 @@ export default function App() {
   // npm 全局目录互斥：有更新任务运行中时，禁用所有批量更新（同一时刻只允许一种工具批量）
   const updateRunning = taskList.some((t) => t.action === "update" && t.status === "running");
   const restartRunning = taskList.some((t) => t.action === "restart" && t.status === "running");
+  const cleanupRunning = taskList.some((t) => t.action === "cleanup" && t.status === "running");
+  const daemonUpdateRunning = taskList.some((t) => t.action === "daemon-update" && t.status === "running");
+  const daemonCleanupRunning = taskList.some((t) => t.action === "cleanup-daemon" && t.status === "running");
+  const daemonBusy = daemonUpdateRunning || daemonCleanupRunning;
 
   const runAction = useCallback(
     async (fn: () => Promise<unknown>) => {
@@ -248,6 +281,29 @@ export default function App() {
   const batchRestart = (hosts: Host[]) =>
     runBatch(hosts, (id) => api.restartAppServer(id));
 
+  const batchCleanup = (tool: ToolId, hosts: Host[]) => {
+    const targets = cleanupTargets(hosts, data?.state ?? {}, tool);
+    if (targets.length === 0) return;
+    const label = tool === "codex" ? "Codex" : "Claude Code";
+    if (!confirm(`清理 ${targets.length} 台主机的 ${label} 旧版本？\n每台保留 current 指向与最新 2 个版本，跳过正在运行的版本。`)) return;
+    void runBatch(targets, (id) => api.cleanupTool(id, tool, 2));
+  };
+
+  const batchDaemonUpdate = (hosts: Host[]) => {
+    const targets = hosts.filter((h) => h.capabilities?.daemonUpdate?.supported !== false && hasStandaloneCodex(data?.state[h.id]) && hasCodexDaemon(data?.state[h.id]));
+    if (targets.length === 0) return;
+    if (!confirm(`用各主机当前的 standalone CLI 包更新 app-server daemon（共 ${targets.length} 台）？\n` +
+      `会替换 daemon 包，可能中断正在运行的 app-server；桌面端/IDE 会重新连接。`)) return;
+    void runBatch(targets, (id) => api.updateDaemon(id));
+  };
+
+  const batchDaemonCleanup = (hosts: Host[]) => {
+    const targets = hosts.filter((h) => h.capabilities?.cleanup?.supported !== false && hasCodexDaemon(data?.state[h.id]));
+    if (targets.length === 0) return;
+    if (!confirm(`清理 ${targets.length} 台主机的 app-server daemon 旧版本？\n每台保留 current 指向与最新 2 个版本，跳过正在运行的版本。`)) return;
+    void runBatch(targets, (id) => api.cleanupDaemon(id, 2));
+  };
+
   const toggleSelect = (id: string, on: boolean) =>
     setSelected((prev) => {
       const next = new Set(prev);
@@ -268,6 +324,10 @@ export default function App() {
   const selClaudeTargets = selectedEnabled.filter((h) => updatable(h, "claude"));
   const allCodexTargets = enabledHosts.filter((h) => updatable(h, "codex"));
   const allClaudeTargets = enabledHosts.filter((h) => updatable(h, "claude"));
+  const allCleanupCodexTargets = cleanupTargets(enabledHosts, data.state, "codex");
+  const allCleanupClaudeTargets = cleanupTargets(enabledHosts, data.state, "claude");
+  const allDaemonUpdateTargets = enabledHosts.filter((h) => h.capabilities?.daemonUpdate?.supported !== false && hasStandaloneCodex(data.state[h.id]) && hasCodexDaemon(data.state[h.id]));
+  const allDaemonCleanupTargets = enabledHosts.filter((h) => h.capabilities?.cleanup?.supported !== false && hasCodexDaemon(data.state[h.id]));
 
   return (
     <div className="page">
@@ -340,6 +400,38 @@ export default function App() {
             title="结束后端 codex app-server 进程，客户端下次连接时自动拉起并加载新配置"
             onClick={() => batchRestart(enabledHosts)}
           >停止 app-server</button>
+          <button
+            className="ghost"
+            disabled={cleanupRunning || batchBusy || allCleanupCodexTargets.length === 0}
+            title={allCleanupCodexTargets.length
+              ? `清理全部 ${allCleanupCodexTargets.length} 台主机的 Codex 旧版本（保留 current + 最新 2 个，跳过运行中）`
+              : "没有可清理的 Codex 旧版本库（需先探测）"}
+            onClick={() => batchCleanup("codex", enabledHosts)}
+          >清理 Codex 旧版本</button>
+          <button
+            className="ghost"
+            disabled={cleanupRunning || batchBusy || allCleanupClaudeTargets.length === 0}
+            title={allCleanupClaudeTargets.length
+              ? `清理全部 ${allCleanupClaudeTargets.length} 台主机的 Claude Code 旧版本（保留 current + 最新 2 个，跳过运行中）`
+              : "没有可清理的 Claude Code 旧版本库（需先探测）"}
+            onClick={() => batchCleanup("claude", enabledHosts)}
+          >清理 Claude Code 旧版本</button>
+          <button
+            className="ghost"
+            disabled={daemonBusy || batchBusy || allDaemonUpdateTargets.length === 0}
+            title={allDaemonUpdateTargets.length
+              ? `用各主机当前 CLI 包更新 app-server daemon（${allDaemonUpdateTargets.length} 台）；可能中断运行中的 app-server`
+              : "没有可更新 daemon 的主机（需 standalone codex 与探测数据）"}
+            onClick={() => batchDaemonUpdate(enabledHosts)}
+          >更新 daemon</button>
+          <button
+            className="ghost"
+            disabled={daemonBusy || batchBusy || allDaemonCleanupTargets.length === 0}
+            title={allDaemonCleanupTargets.length
+              ? `清理 ${allDaemonCleanupTargets.length} 台主机的 daemon 旧版本（保留 current + 最新 2 个，跳过运行中）`
+              : "没有可清理的 daemon 旧版本库（需先探测）"}
+            onClick={() => batchDaemonCleanup(enabledHosts)}
+          >清理 daemon 旧版本</button>
         </div>
       </div>
 
@@ -443,6 +535,9 @@ export default function App() {
           host={data.hosts.find((h) => h.id === probeHostId)!}
           config={data.config}
           onAction={() => { setProbeHostId(null); refreshHosts(); }}
+          onRefresh={refreshHosts}
+          cleanupRunning={cleanupRunning}
+          daemonBusy={daemonBusy}
           hostName={data.hosts.find((h) => h.id === probeHostId)?.name ?? probeHostId}
           probe={data.state[probeHostId]!.probe!}
           onClose={() => setProbeHostId(null)}
@@ -673,6 +768,7 @@ function SettingsModal(props: {
     },
     claude: { disableAutoUpdater: props.config.autoUpdate?.claude?.disableAutoUpdater ?? true }
   });
+  const [syncDaemon, setSyncDaemon] = useState(props.config.daemon?.syncAfterCliUpdate ?? true);
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -685,7 +781,8 @@ function SettingsModal(props: {
         versions: { checkIntervalMinutes: Number(intervalMin) || 360 },
         download: { proxy, githubMirror: mirror, githubToken: token, cacheDir },
         tools: toolsCfg,
-        autoUpdate: auCfg
+        autoUpdate: auCfg,
+        daemon: { syncAfterCliUpdate: syncDaemon }
       });
       if (applyNow) await api.autoUpdateAll();
       props.onSaved();
@@ -790,6 +887,14 @@ function SettingsModal(props: {
             </label>
           </div>
         ))}
+      </fieldset>
+
+      <fieldset className="field-group">
+        <legend>更新行为</legend>
+        <label className="field inline">
+          <input type="checkbox" checked={syncDaemon} onChange={(e) => setSyncDaemon(e.target.checked)} />
+          <span>更新 Codex CLI 后自动同步 app-server daemon（--from-cli；可能中断运行中的 app-server）</span>
+        </label>
       </fieldset>
 
       <fieldset className="field-group">
@@ -933,11 +1038,23 @@ function ProbeBadges(props: { state: HostState; tool: ToolId; onShow: () => void
 
 const CTX_LABELS: Record<string, string> = { shell: "当前 shell", login: "登录 shell", interactive: "交互 shell" };
 
-function ProbeModal(props: { host: Host; config: Config; onAction: () => void; hostName: string; probe: ProbeResult; onClose: () => void }) {
+function ProbeModal(props: { host: Host; config: Config; onAction: () => void; onRefresh: () => void; cleanupRunning: boolean; daemonBusy: boolean; hostName: string; probe: ProbeResult; onClose: () => void }) {
   const p = props.probe;
   const kv = (label: string, value?: string) =>
     value ? <div><span className="muted">{label}</span> <code>{value}</code></div> : null;
   const hitEntries = p.pathEntries.filter((e) => e.codex || e.claude);
+  // standalone CLI 与 daemon 槽位的当前版本：桌面端 SSH 复用 daemon 包，版本错配会导致连接失败
+  const versionAt = (sub: "standalone" | "app-server-daemon") => {
+    const root = p.pkgRoots.find((r) => r.sub === sub);
+    if (!root || !root.current || root.current === "none") return "";
+    const cur = root.current.replace(/\\/g, "/").toLowerCase();
+    return p.candidates.find((c) =>
+      c.tool === "codex" && c.realPath.replace(/\\/g, "/").toLowerCase().startsWith(cur)
+    )?.version ?? "";
+  };
+  const cliVersion = versionAt("standalone");
+  const daemonVersion = versionAt("app-server-daemon");
+  const daemonRoot = p.pkgRoots.find((r) => r.sub === "app-server-daemon");
   return (
     <Modal title={`探测结果：${props.hostName}`} onClose={props.onClose}>
       <div className="probe">
@@ -996,6 +1113,17 @@ function ProbeModal(props: { host: Host; config: Config; onAction: () => void; h
           </table>
         )}
 
+        <h4>app-server daemon</h4>
+        <div className="kv">
+          {kv("standalone CLI 版本", cliVersion)}
+          {kv("daemon 版本", daemonVersion)}
+          {kv("daemon current", daemonRoot?.current)}
+          {kv("daemon releases", daemonRoot?.releases.join("、"))}
+        </div>
+        {cliVersion && daemonVersion && cliVersion !== daemonVersion && (
+          <p className="probe-warning">CLI 与 daemon 版本不一致。桌面端通过 SSH 连接时会复用旧 daemon 包，可能连不上；建议执行「更新 daemon」。</p>
+        )}
+
         <h4>官方自动更新现状</h4>
         <div className="kv">
           {kv("codex 启动检查", p.autoUpdate.codexCfgStartupCheck)}
@@ -1022,16 +1150,35 @@ function ProbeModal(props: { host: Host; config: Config; onAction: () => void; h
           {(["codex", "claude"] as const).map((t) => {
             const hasLib = t === "codex" ? p.pkgRoots.some((r) => r.sub === "standalone") : p.meta.claudeVersionsDir !== "(absent)";
             return (
-              <button key={t} className="ghost" disabled={!hasLib || props.host.capabilities?.cleanup?.supported === false}
+              <button key={t} className="ghost" disabled={!hasLib || props.cleanupRunning || props.host.capabilities?.cleanup?.supported === false}
                 title={props.host.capabilities?.cleanup?.reason || (hasLib ? `清理 ${t} 旧版本（保留 current + 最新 2 个，跳过运行中）` : "无 standalone 版本库")}
                 onClick={() => {
                   if (confirm(`清理 ${t} 的旧版本？\n保留 current 指向与最新 2 个，跳过正在运行的版本。`)) {
-                    api.cleanupTool(props.host.id, t, 2).then(props.onAction).catch((e) => alert((e as Error).message));
+                    // 保持弹窗打开：任务完成后后端会重新探测，候选表随主机数据刷新自动更新
+                    api.cleanupTool(props.host.id, t, 2).then(props.onRefresh).catch((e) => alert((e as Error).message));
                   }
                 }}
               >清理 {t} 旧版本</button>
             );
           })}
+          <button className="ghost"
+            disabled={!daemonRoot || p.pkgRoots.every((r) => r.sub !== "standalone") || props.daemonBusy || props.host.capabilities?.daemonUpdate?.supported === false}
+            title={props.host.capabilities?.daemonUpdate?.reason || (!daemonRoot ? "无 daemon 版本库（桌面端首次 SSH 连接会自动 bootstrap）" : "用当前 standalone CLI 包更新 daemon（--from-cli）；可能中断运行中的 app-server")}
+            onClick={() => {
+              if (confirm(`用当前 CLI 包更新 ${props.hostName} 的 app-server daemon？\n会替换 daemon 包，可能中断正在运行的 app-server；桌面端/IDE 会重新连接。`)) {
+                api.updateDaemon(props.host.id).then(props.onRefresh).catch((e) => alert((e as Error).message));
+              }
+            }}
+          >更新 daemon</button>
+          <button className="ghost"
+            disabled={!daemonRoot || props.daemonBusy || props.host.capabilities?.cleanup?.supported === false}
+            title={daemonRoot ? "清理 daemon 旧包（保留 current + 最新 2 个，跳过运行中）" : "无 daemon 版本库"}
+            onClick={() => {
+              if (confirm(`清理 ${props.hostName} 的 app-server daemon 旧版本？\n保留 current 指向与最新 2 个，跳过正在运行的版本。`)) {
+                api.cleanupDaemon(props.host.id, 2).then(props.onRefresh).catch((e) => alert((e as Error).message));
+              }
+            }}
+          >清理 daemon 旧版本</button>
           <button className="ghost"
             title="把安装目录去重置顶：Bash 环境写 shell rc，Windows 环境写注册表用户 PATH，含备份"
             onClick={() => {

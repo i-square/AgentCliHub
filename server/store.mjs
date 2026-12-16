@@ -35,6 +35,8 @@ const DEFAULT_CONFIG = {
     codex: { startupCheck: false, daemonAutoStart: false, daemonAutoUpdate: false, daemonIntervalMinutes: 120 },
     claude: { disableAutoUpdater: true }
   },
+  // hub 维护策略：更新 Codex CLI 后自动用 --from-cli 同步 app-server daemon（可能中断运行中的 app-server）
+  daemon: { syncAfterCliUpdate: true },
   // 版本号统取：固定间隔检查（分钟），启动时按上次检查时间决定是否立即检查
   versions: { checkIntervalMinutes: 360 },
   // 外网出口：代理模板（透传 curl --proxy，支持 socks5h://[user:pass@]host:port）、GitHub 镜像前缀与 token
@@ -90,6 +92,7 @@ export function loadConfig() {
       codex: { ...defaults.autoUpdate.codex, ...(raw.autoUpdate?.codex ?? {}) },
       claude: { ...defaults.autoUpdate.claude, ...(raw.autoUpdate?.claude ?? {}) }
     },
+    daemon: { ...defaults.daemon, ...(raw.daemon ?? {}) },
     download: { ...defaults.download, ...(raw.download ?? {}) },
     catalog: {
       ...defaults.catalog,

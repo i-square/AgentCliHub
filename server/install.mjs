@@ -7,10 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
-import { loadState, saveState } from "./store.mjs";
+import { loadState } from "./store.mjs";
 import { updateTool, bashPrelude } from "./tools.mjs";
 import { curlText } from "./versions.mjs";
-import { probeHost } from "./probe.mjs";
+import { refreshProbeState } from "./probe.mjs";
+import { updateCodexDaemon } from "./maintenance.mjs";
 import { codexTarget, claudePlatform } from "./platform.mjs";
 import { detectHostShell, runHostBash, runHostPwsh } from "./hostShell.mjs";
 import { requireCapability } from "./capabilities.mjs";
@@ -575,6 +576,16 @@ if ((Get-Ver (Join-Path $installDir 'claude.exe')) -eq $ver) { Write-Output '__A
   return r.code === 0 && r.stdout.includes("__ALREADY__");
 }
 
+/** 写操作后刷新候选快照；失败只告警，不推翻已完成的安装/更新。 */
+async function tryRefreshProbe(host, onData) {
+  try {
+    return await refreshProbeState(host, onData);
+  } catch (e) {
+    onData(`[warn] 重新探测失败（候选列表需手动刷新）：${e.message}\n`);
+    return null;
+  }
+}
+
 /**
  * 安装/切换工具。method=standalone（默认，本函数处理）或 npm（委托现有 updateTool）。
  * @returns {Promise<string>} 任务摘要
@@ -586,6 +597,8 @@ export async function installTool(host, tool, opts, onData) {
   if (method === "npm") {
     onData("[install] method=npm，走 npm 全局安装\n");
     await updateTool(host, tool, onData);
+    // npm 安装同样改变候选版本，安装后刷新快照，避免 UI 显示旧的候选列表
+    await tryRefreshProbe(host, onData);
     return `${tool} 已按 npm 方式更新`;
   }
   const runtime = await requireCapability(host, "standaloneInstall");
@@ -624,12 +637,22 @@ export async function installTool(host, tool, opts, onData) {
 
   const takeover = await takeoverAutoUpdate(host, tool, config, { pinnedVersion: pinned, channel: toolCfg.channel }, onData);
 
-  // 验证 + 刷新探测快照
+  // CLI 更新后同步 daemon：桌面端 SSH 复用 daemon 包，版本落后会导致连不上。
+  // 仅当目标机已有 daemon 版本库时同步；失败只告警，不影响 CLI 更新结果。
+  if (tool === "codex" && config.daemon?.syncAfterCliUpdate !== false) {
+    try {
+      if (await exists(host, "~/.codex/packages/app-server-daemon", { directory: true })) {
+        onData("\n[daemon] CLI 已更新，同步 app-server daemon（--from-cli）…\n");
+        onData(`[daemon] ${await updateCodexDaemon(host, onData)}\n`);
+      }
+    } catch (e) {
+      onData(`[warn] daemon 同步失败（不影响 CLI 更新）：${e.message}\n`);
+    }
+  }
+
+  // 验证 + 刷新探测快照（探测失败即视为安装验证失败）
   onData("[verify] 重新探测验证…\n");
-  const probe = await probeHost(host, () => {});
-  const st = loadState();
-  st.hosts[host.id] = { ...st.hosts[host.id], probe };
-  saveState(st);
+  const probe = await refreshProbeState(host, onData);
   const hit = probe.candidates.find(
     (c) => c.tool === tool && c.version === version && (c.method === "standalone-official" || c.method === "unknown")
   );

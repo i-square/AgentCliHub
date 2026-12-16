@@ -11,6 +11,7 @@ const operations = {
   claudeSettings: { label: "Claude 设置写入" },
   restart: { label: "app-server 停止" },
   cleanup: { label: "旧版本清理", platforms: ["windows", "linux"] },
+  daemonUpdate: { label: "app-server daemon 更新", platforms: ["windows", "linux", "darwin"] },
   pathRepair: { label: "PATH 修复" }
 };
 
